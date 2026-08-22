@@ -1,0 +1,32 @@
+# Visual Studio
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Unreal generated/build folders
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+
+# Build artifacts
+*.obj
+*.pch
+*.pdb
+*.dll
+*.exe
+*.lib
+*.exp
+*.ilk
+
+# Logs / temporary files
+*.log
+*.tmp
+*.temp
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
