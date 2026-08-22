@@ -1,6 +1,7 @@
 #include "CycleBuffers.h"
 
 #include "Buildables/FGBuildableGeneratorFuel.h"
+#include "Buildables/FGBuildableGeneratorNuclear.h"
 #include "Buildables/FGBuildableManufacturer.h"
 #include "EngineUtils.h"
 #include "FGInventoryComponent.h"
@@ -17,6 +18,8 @@ namespace
 {
 	static const FString InputSettingId = TEXT("CycleBuffers.InputBufferCycles");
 	static const FString OutputSettingId = TEXT("CycleBuffers.OutputBufferCycles");
+	static const FString EnableMachineBuffersSettingId = TEXT("CycleBuffers.EnableMachineBuffers");
+	static const FString EnableStackBypassSettingId = TEXT("CycleBuffers.EnableStackBypass");
 	static const FString EnableGeneratorBuffersSettingId = TEXT("CycleBuffers.EnableGeneratorBuffers");
 	static const FString GeneratorBufferCyclesSettingId = TEXT("CycleBuffers.GeneratorBufferCycles");
 
@@ -32,6 +35,11 @@ namespace
 		TArray<FCachedItemLimit> Outputs;
 	};
 
+	using FManufacturerInventoryChangedSignature = void (AFGBuildableManufacturer::*)(
+		TSubclassOf<UFGItemDescriptor>,
+		const int32,
+		UFGInventoryComponent*);
+
 	class FManufacturerCacheAccessor : public AFGBuildableManufacturer
 	{
 	public:
@@ -39,6 +47,18 @@ namespace
 		{
 			return &FManufacturerCacheAccessor::mCachedIngredientData;
 		}
+
+		inline static constexpr FManufacturerInventoryChangedSignature InvalidateInputItemAddedPtr =
+			static_cast<FManufacturerInventoryChangedSignature>(
+				&FManufacturerCacheAccessor::InvalidateCacheCanProduce_InputItemAdded);
+
+		inline static constexpr FManufacturerInventoryChangedSignature InvalidateOutputItemAddedPtr =
+			static_cast<FManufacturerInventoryChangedSignature>(
+				&FManufacturerCacheAccessor::InvalidateCacheCanProduce_OutputItemAdded);
+
+		inline static constexpr FManufacturerInventoryChangedSignature InvalidateOutputItemRemovedPtr =
+			static_cast<FManufacturerInventoryChangedSignature>(
+				&FManufacturerCacheAccessor::InvalidateCacheCanProduce_OutputItemRemoved);
 	};
 
 	using FFactoryCollectFuelSignature = void (AFGBuildableGeneratorFuel::*)(float);
@@ -48,11 +68,11 @@ namespace
 	{
 	public:
 		inline static constexpr FFactoryCollectFuelSignature FactoryCollectFuelPtr =
-			static_cast<FFactoryCollectFuelSignature>(&AFGBuildableGeneratorFuel::Factory_CollectFuel);
+			static_cast<FFactoryCollectFuelSignature>(&FGeneratorFuelAccessor::Factory_CollectFuel);
 
 		inline static constexpr FFactoryCollectSupplementalSignature FactoryCollectSupplementalPtr =
 			static_cast<FFactoryCollectSupplementalSignature>(
-				&AFGBuildableGeneratorFuel::Factory_CollectSupplementalResource);
+				&FGeneratorFuelAccessor::Factory_CollectSupplementalResource);
 
 		static auto GetFuelLoadAmountMember()
 		{
@@ -76,6 +96,8 @@ namespace
 
 	int32 CachedInputBufferCycles = INDEX_NONE;
 	int32 CachedOutputBufferCycles = INDEX_NONE;
+	bool CachedMachineBuffersEnabled = true;
+	bool CachedStackBypassEnabled = false;
 	bool CachedGeneratorBuffersEnabled = true;
 	int32 CachedGeneratorBufferCycles = 3;
 
@@ -85,27 +107,111 @@ namespace
 	void ApplyCycleBuffers(AFGBuildableManufacturer* Manufacturer);
 	void ApplyGeneratorBuffers(AFGBuildableGeneratorFuel* Generator);
 
+	void NotifyManufacturerInputCapacityChanged(
+		AFGBuildableManufacturer* Manufacturer,
+		TSubclassOf<UFGItemDescriptor> ItemClass,
+		const int32 OldCapacity,
+		const int32 NewCapacity)
+	{
+		if (!IsValid(Manufacturer) || OldCapacity == NewCapacity)
+		{
+			return;
+		}
+
+		/*
+		 * Input inventory contents have not changed, but changing their capacity can
+		 * affect the manufacturer's next collection/production decision. The normal
+		 * input-item notification invalidates the manufacturer's cached CanProduce
+		 * state; use it here so live setting changes are reconsidered immediately.
+		 *
+		 * Use the "item added" invalidation path for either direction. We only want
+		 * the cache refresh, not to imply that ingredients were actually removed.
+		 */
+		(Manufacturer->*FManufacturerCacheAccessor::InvalidateInputItemAddedPtr)(
+			ItemClass,
+			1,
+			nullptr);
+	}
+
+	void NotifyManufacturerOutputCapacityChanged(
+		AFGBuildableManufacturer* Manufacturer,
+		TSubclassOf<UFGItemDescriptor> ItemClass,
+		const int32 OldCapacity,
+		const int32 NewCapacity)
+	{
+		if (!IsValid(Manufacturer) || OldCapacity == NewCapacity)
+		{
+			return;
+		}
+
+		/*
+		 * AFGBuildableManufacturer caches whether its output has room. Changing an
+		 * arbitrary slot size does not fire the normal inventory add/remove callbacks,
+		 * so that cache can otherwise remain stale until an item physically moves.
+		 *
+		 * Mimic the equivalent inventory-direction notification:
+		 *   capacity decreased -> output effectively became fuller
+		 *   capacity increased -> output effectively gained space
+		 *
+		 * The callback arguments are only used as inventory-change context by the
+		 * manufacturer; the inventory contents themselves are not modified.
+		 */
+		if (NewCapacity < OldCapacity)
+		{
+			(Manufacturer->*FManufacturerCacheAccessor::InvalidateOutputItemAddedPtr)(
+				ItemClass,
+				1,
+				nullptr);
+		}
+		else
+		{
+			(Manufacturer->*FManufacturerCacheAccessor::InvalidateOutputItemRemovedPtr)(
+				ItemClass,
+				1,
+				nullptr);
+		}
+	}
+
 	int32 CalculateCycleCap(const int32 AmountPerCycle, const int32 NumberOfCycles)
 	{
 		return FMath::Max(1, AmountPerCycle * NumberOfCycles);
 	}
 
-	int32 ClampToEffectiveStackSize(
-		const TSubclassOf<UFGItemDescriptor> ItemClass,
-		const int32 RequestedLimit)
+	const FCachedItemLimit* FindCachedLimit(
+		const TArray<FCachedItemLimit>& Limits,
+		TSubclassOf<UFGItemDescriptor> ItemClass)
 	{
 		if (!ItemClass)
 		{
-			return FMath::Max(1, RequestedLimit);
+			return nullptr;
+		}
+
+		return Limits.FindByPredicate(
+			[ItemClass](const FCachedItemLimit& Entry)
+			{
+				return Entry.ItemClass == ItemClass;
+			});
+	}
+
+	int32 ClampToEffectiveStackSize(
+		const TSubclassOf<UFGItemDescriptor> ItemClass,
+		const int32 RequestedLimit,
+		const bool AllowStackBypass)
+	{
+		const int32 SafeRequestedLimit = FMath::Max(1, RequestedLimit);
+
+		if (AllowStackBypass || !ItemClass)
+		{
+			return SafeRequestedLimit;
 		}
 
 		const int32 EffectiveStackSize = UFGItemDescriptor::GetStackSize(ItemClass);
 		if (EffectiveStackSize <= 0)
 		{
-			return FMath::Max(1, RequestedLimit);
+			return SafeRequestedLimit;
 		}
 
-		return FMath::Max(1, FMath::Min(RequestedLimit, EffectiveStackSize));
+		return FMath::Min(SafeRequestedLimit, EffectiveStackSize);
 	}
 
 	int32 GetGeneratorFuelLoadAmount(AFGBuildableGeneratorFuel* Generator)
@@ -165,7 +271,10 @@ namespace
 		const TSubclassOf<UFGItemDescriptor> FuelClass = Generator->GetCurrentFuelClass();
 		if (!FuelClass)
 		{
-			return INDEX_NONE;
+			/* Assume Coal until the first fuel item is known. Keep a 6.4 m3 minimum
+			 * so a first Compacted Coal burn can always start. */
+			const int32 CoalBasedLimit = 3000 * CachedGeneratorBufferCycles;
+			return FMath::Max(6400, CoalBasedLimit);
 		}
 
 		const float FuelEnergyMJ = UFGItemDescriptor::GetEnergyValue(FuelClass);
@@ -275,7 +384,10 @@ namespace
 	void HandleSessionSettingUpdated(const FString SettingId, const FVariant Value)
 	{
 		const bool ManufacturerSettingChanged =
-			SettingId == InputSettingId || SettingId == OutputSettingId;
+			SettingId == EnableMachineBuffersSettingId ||
+			SettingId == EnableStackBypassSettingId ||
+			SettingId == InputSettingId ||
+			SettingId == OutputSettingId;
 		const bool GeneratorSettingChanged =
 			SettingId == EnableGeneratorBuffersSettingId || SettingId == GeneratorBufferCyclesSettingId;
 
@@ -357,8 +469,15 @@ namespace
 		}
 	}
 
-	void GetCycleBufferSettings(UObject* WorldContext, int32& OutInputCycles, int32& OutOutputCycles)
+	void GetCycleBufferSettings(
+		UObject* WorldContext,
+		bool& OutEnabled,
+		bool& OutAllowStackBypass,
+		int32& OutInputCycles,
+		int32& OutOutputCycles)
 	{
+		OutEnabled = true;
+		OutAllowStackBypass = false;
 		OutInputCycles = 3;
 		OutOutputCycles = 10;
 
@@ -379,6 +498,8 @@ namespace
 			return;
 		}
 
+		OutEnabled = SessionSettings->GetBoolOptionValue(EnableMachineBuffersSettingId);
+		OutAllowStackBypass = SessionSettings->GetBoolOptionValue(EnableStackBypassSettingId);
 		OutInputCycles = SessionSettings->GetIntOptionValue(InputSettingId);
 		OutOutputCycles = SessionSettings->GetIntOptionValue(OutputSettingId);
 
@@ -392,9 +513,15 @@ namespace
 		}
 	}
 
-	void CheckForConfigurationChange(const int32 InputCycles, const int32 OutputCycles)
+	void CheckForConfigurationChange(
+		const int32 InputCycles,
+		const int32 OutputCycles,
+		const bool AllowStackBypass)
 	{
-		if (InputCycles == CachedInputBufferCycles && OutputCycles == CachedOutputBufferCycles)
+		if (
+			InputCycles == CachedInputBufferCycles &&
+			OutputCycles == CachedOutputBufferCycles &&
+			AllowStackBypass == CachedStackBypassEnabled)
 		{
 			return;
 		}
@@ -402,6 +529,7 @@ namespace
 		RecipeLimitCache.Empty();
 		CachedInputBufferCycles = InputCycles;
 		CachedOutputBufferCycles = OutputCycles;
+		CachedStackBypassEnabled = AllowStackBypass;
 	}
 
 	const FCachedRecipeLimits* GetOrCreateRecipeLimits(AFGBuildableManufacturer* Manufacturer)
@@ -419,10 +547,18 @@ namespace
 			return nullptr;
 		}
 
+		bool Enabled = true;
+		bool AllowStackBypass = false;
 		int32 InputCycles = 3;
 		int32 OutputCycles = 10;
-		GetCycleBufferSettings(Manufacturer, InputCycles, OutputCycles);
-		CheckForConfigurationChange(InputCycles, OutputCycles);
+		GetCycleBufferSettings(
+			Manufacturer,
+			Enabled,
+			AllowStackBypass,
+			InputCycles,
+			OutputCycles);
+		CachedMachineBuffersEnabled = Enabled;
+		CheckForConfigurationChange(InputCycles, OutputCycles, AllowStackBypass);
 
 		if (const FCachedRecipeLimits* Existing = RecipeLimitCache.Find(Recipe))
 		{
@@ -446,7 +582,8 @@ namespace
 			Limit.ItemClass = Ingredient.ItemClass;
 			Limit.BufferLimit = ClampToEffectiveStackSize(
 				Ingredient.ItemClass,
-				CalculateCycleCap(Ingredient.Amount, InputCycles));
+				CalculateCycleCap(Ingredient.Amount, InputCycles),
+				AllowStackBypass);
 		}
 
 		for (const FItemAmount& Product : Products)
@@ -460,27 +597,133 @@ namespace
 			Limit.ItemClass = Product.ItemClass;
 			Limit.BufferLimit = ClampToEffectiveStackSize(
 				Product.ItemClass,
-				CalculateCycleCap(Product.Amount, OutputCycles));
+				CalculateCycleCap(Product.Amount, OutputCycles),
+				AllowStackBypass);
 		}
 
 		return &RecipeLimitCache.Add(Recipe, MoveTemp(NewLimits));
 	}
 
-	const FCachedItemLimit* FindCachedLimit(
-		const TArray<FCachedItemLimit>& Limits,
-		TSubclassOf<UFGItemDescriptor> ItemClass)
+	void RestoreManufacturerBuffers(AFGBuildableManufacturer* Manufacturer)
 	{
-		return Limits.FindByPredicate(
-			[ItemClass](const FCachedItemLimit& Entry)
+		if (!IsValid(Manufacturer) || !Manufacturer->GetCurrentRecipe())
+		{
+			return;
+		}
+
+		UFGInventoryComponent* InputInventory = Manufacturer->GetInputInventory();
+		UFGInventoryComponent* OutputInventory = Manufacturer->GetOutputInventory();
+
+		if (IsValid(InputInventory))
+		{
+			for (int32 SlotIndex = 0; SlotIndex < InputInventory->GetSizeLinear(); ++SlotIndex)
 			{
-				return Entry.ItemClass == ItemClass;
-			});
+				const int32 OldCapacity = InputInventory->GetSlotSize(SlotIndex);
+
+				TSubclassOf<UFGItemDescriptor> ItemClass = InputInventory->GetAllowedItemOnIndex(SlotIndex);
+				if (!ItemClass)
+				{
+					FInventoryStack Stack;
+					if (InputInventory->GetStackFromIndex(SlotIndex, Stack) && Stack.HasItems())
+					{
+						ItemClass = Stack.Item.GetItemClass();
+					}
+				}
+
+				InputInventory->RemoveArbitrarySlotSize(SlotIndex);
+
+				const int32 NewCapacity = InputInventory->GetSlotSize(SlotIndex);
+				NotifyManufacturerInputCapacityChanged(
+					Manufacturer,
+					ItemClass,
+					OldCapacity,
+					NewCapacity);
+			}
+		}
+
+		if (IsValid(OutputInventory))
+		{
+			for (int32 SlotIndex = 0; SlotIndex < OutputInventory->GetSizeLinear(); ++SlotIndex)
+			{
+				const int32 OldCapacity = OutputInventory->GetSlotSize(SlotIndex);
+
+				TSubclassOf<UFGItemDescriptor> ItemClass = OutputInventory->GetAllowedItemOnIndex(SlotIndex);
+				if (!ItemClass)
+				{
+					FInventoryStack Stack;
+					if (OutputInventory->GetStackFromIndex(SlotIndex, Stack) && Stack.HasItems())
+					{
+						ItemClass = Stack.Item.GetItemClass();
+					}
+				}
+
+				OutputInventory->RemoveArbitrarySlotSize(SlotIndex);
+
+				const int32 NewCapacity = OutputInventory->GetSlotSize(SlotIndex);
+				NotifyManufacturerOutputCapacityChanged(
+					Manufacturer,
+					ItemClass,
+					OldCapacity,
+					NewCapacity);
+			}
+		}
+
+		auto CachedIngredientDataMember = FManufacturerCacheAccessor::GetCachedIngredientDataMember();
+		TArray<FSimpleIngredientData>& CachedIngredientData = Manufacturer->*CachedIngredientDataMember;
+		const TArray<FItemAmount> Ingredients =
+			UFGRecipe::GetIngredients(Manufacturer, Manufacturer->GetCurrentRecipe());
+
+		// mCachedIngredientData is not guaranteed to use the same cross-form ordering
+		// as the recipe ingredient array. Only solid entries need touching here:
+		// native belt admission uses their cached StackSize, while fluid/gas inputs
+		// are governed by the inventory slot-size override itself.
+		int32 NextSolidIngredient = 0;
+		for (FSimpleIngredientData& CachedIngredient : CachedIngredientData)
+		{
+			if (CachedIngredient.Form != EResourceForm::RF_SOLID)
+			{
+				continue;
+			}
+
+			while (NextSolidIngredient < Ingredients.Num())
+			{
+				const FItemAmount& Ingredient = Ingredients[NextSolidIngredient++];
+				if (Ingredient.ItemClass &&
+					UFGItemDescriptor::GetForm(Ingredient.ItemClass) == EResourceForm::RF_SOLID)
+				{
+					CachedIngredient.StackSize =
+						UFGItemDescriptor::GetStackSize(Ingredient.ItemClass);
+					break;
+				}
+			}
+		}
 	}
 
 	void ApplyCycleBuffers(AFGBuildableManufacturer* Manufacturer)
 	{
 		if (!IsValid(Manufacturer) || !Manufacturer->GetCurrentRecipe())
 		{
+			return;
+		}
+
+		EnsureCorrectWorld(Manufacturer);
+
+		bool Enabled = true;
+		bool AllowStackBypass = false;
+		int32 InputCycles = 3;
+		int32 OutputCycles = 10;
+		GetCycleBufferSettings(
+			Manufacturer,
+			Enabled,
+			AllowStackBypass,
+			InputCycles,
+			OutputCycles);
+		CachedMachineBuffersEnabled = Enabled;
+		CheckForConfigurationChange(InputCycles, OutputCycles, AllowStackBypass);
+
+		if (!CachedMachineBuffersEnabled)
+		{
+			RestoreManufacturerBuffers(Manufacturer);
 			return;
 		}
 
@@ -497,54 +740,85 @@ namespace
 			return;
 		}
 
+		/*
+		 * Apply the stored-slot limit using the actual item where available, falling
+		 * back to the inventory filter while empty. Fluid pull capacity is handled
+		 * separately by the GetSlotSize hook below because the native manufacturer
+		 * code may query a different pipe access index before depositing into the
+		 * recipe ingredient slot.
+		 */
 		for (int32 SlotIndex = 0; SlotIndex < InputInventory->GetSizeLinear(); ++SlotIndex)
 		{
-			const TSubclassOf<UFGItemDescriptor> AllowedItem =
-				InputInventory->GetAllowedItemOnIndex(SlotIndex);
-			if (!AllowedItem)
+			TSubclassOf<UFGItemDescriptor> ItemClass = nullptr;
+
+			FInventoryStack Stack;
+			if (InputInventory->GetStackFromIndex(SlotIndex, Stack) && Stack.HasItems())
 			{
-				continue;
+				ItemClass = Stack.Item.GetItemClass();
+			}
+			else
+			{
+				ItemClass = InputInventory->GetAllowedItemOnIndex(SlotIndex);
 			}
 
-			if (const FCachedItemLimit* Limit = FindCachedLimit(Limits->Inputs, AllowedItem))
+			if (const FCachedItemLimit* Limit = FindCachedLimit(Limits->Inputs, ItemClass))
 			{
+				const int32 OldCapacity = InputInventory->GetSlotSize(SlotIndex);
+
 				InputInventory->AddArbitrarySlotSize(SlotIndex, Limit->BufferLimit);
+
+				const int32 NewCapacity = InputInventory->GetSlotSize(SlotIndex);
+				NotifyManufacturerInputCapacityChanged(
+					Manufacturer,
+					ItemClass,
+					OldCapacity,
+					NewCapacity);
 			}
 		}
 
-		for (int32 SlotIndex = 0; SlotIndex < OutputInventory->GetSizeLinear(); ++SlotIndex)
+		const int32 OutputEntriesToApply =
+			FMath::Min(OutputInventory->GetSizeLinear(), Limits->Outputs.Num());
+		for (int32 SlotIndex = 0; SlotIndex < OutputEntriesToApply; ++SlotIndex)
 		{
-			const TSubclassOf<UFGItemDescriptor> AllowedItem =
-				OutputInventory->GetAllowedItemOnIndex(SlotIndex);
-			if (!AllowedItem)
-			{
-				continue;
-			}
+			const FCachedItemLimit& OutputLimit = Limits->Outputs[SlotIndex];
+			const int32 OldCapacity = OutputInventory->GetSlotSize(SlotIndex);
 
-			if (const FCachedItemLimit* Limit = FindCachedLimit(Limits->Outputs, AllowedItem))
-			{
-				OutputInventory->AddArbitrarySlotSize(SlotIndex, Limit->BufferLimit);
-			}
+			OutputInventory->AddArbitrarySlotSize(
+				SlotIndex,
+				OutputLimit.BufferLimit);
+
+			const int32 NewCapacity = OutputInventory->GetSlotSize(SlotIndex);
+			NotifyManufacturerOutputCapacityChanged(
+				Manufacturer,
+				OutputLimit.ItemClass,
+				OldCapacity,
+				NewCapacity);
 		}
 
 		auto CachedIngredientDataMember = FManufacturerCacheAccessor::GetCachedIngredientDataMember();
 		TArray<FSimpleIngredientData>& CachedIngredientData = Manufacturer->*CachedIngredientDataMember;
-		const int32 EntriesToUpdate = FMath::Min(CachedIngredientData.Num(), Limits->Inputs.Num());
 
-		for (int32 Index = 0; Index < EntriesToUpdate; ++Index)
+		// Do not map this cache to recipe inputs by raw array index. Blenders can
+		// order fluid/gas/solid cached entries differently from UFGRecipe::GetIngredients().
+		// We only need to change solid cached StackSize values for native belt admission.
+		int32 NextSolidLimit = 0;
+		for (FSimpleIngredientData& CachedIngredient : CachedIngredientData)
 		{
-			CachedIngredientData[Index].StackSize = Limits->Inputs[Index].BufferLimit;
-		}
+			if (CachedIngredient.Form != EResourceForm::RF_SOLID)
+			{
+				continue;
+			}
 
-		if (CachedIngredientData.Num() != Limits->Inputs.Num())
-		{
-			UE_LOG(
-				LogCycleBuffers,
-				Warning,
-				TEXT("Ingredient cache count mismatch for %s: native=%d cached=%d"),
-				*Manufacturer->GetName(),
-				CachedIngredientData.Num(),
-				Limits->Inputs.Num());
+			while (NextSolidLimit < Limits->Inputs.Num())
+			{
+				const FCachedItemLimit& Limit = Limits->Inputs[NextSolidLimit++];
+				if (Limit.ItemClass &&
+					UFGItemDescriptor::GetForm(Limit.ItemClass) == EResourceForm::RF_SOLID)
+				{
+					CachedIngredient.StackSize = Limit.BufferLimit;
+					break;
+				}
+			}
 		}
 	}
 
@@ -617,7 +891,10 @@ namespace
 		}
 
 		const int32 WaterIndex = Generator->GetSupplementalResourceInventoryIndex();
-		if (WaterIndex >= 0 && WaterIndex < FuelInventory->GetSizeLinear())
+		if (
+			!Generator->IsA<AFGBuildableGeneratorNuclear>() &&
+			WaterIndex >= 0 &&
+			WaterIndex < FuelInventory->GetSizeLinear())
 		{
 			FuelInventory->RemoveArbitrarySlotSize(WaterIndex);
 		}
@@ -625,6 +902,13 @@ namespace
 
 	bool ApplyGeneratorWaterLimitIfReady(AFGBuildableGeneratorFuel* Generator, int32& OutWaterLimit)
 	{
+		if (!IsValid(Generator) || Generator->IsA<AFGBuildableGeneratorNuclear>())
+		{
+			OutWaterLimit = INDEX_NONE;
+			return false;
+		}
+
+
 		const int32 CalculatedWaterLimit = CalculateGeneratorWaterLimit(Generator);
 		if (CalculatedWaterLimit <= 0)
 		{
@@ -692,7 +976,10 @@ namespace
 		{
 			FuelInventory->RemoveArbitrarySlotSize(FuelIndex);
 		}
-		if (WaterIndex >= 0 && WaterIndex < FuelInventory->GetSizeLinear())
+		if (
+			!Generator->IsA<AFGBuildableGeneratorNuclear>() &&
+			WaterIndex >= 0 &&
+			WaterIndex < FuelInventory->GetSizeLinear())
 		{
 			FuelInventory->RemoveArbitrarySlotSize(WaterIndex);
 
@@ -725,6 +1012,42 @@ namespace
 		/* Fuel may not yet be known at BeginPlay; the supplemental hook retries lazily. */
 		int32 IgnoredWaterLimit = INDEX_NONE;
 		ApplyGeneratorWaterLimitIfReady(Generator, IgnoredWaterLimit);
+	}
+
+	const FCachedItemLimit* GetManufacturerFluidInputLimit(
+		const UFGInventoryComponent* Inventory,
+		TSubclassOf<UFGItemDescriptor> ItemClass)
+	{
+		if (!IsValid(Inventory) || !ItemClass || !CachedMachineBuffersEnabled)
+		{
+			return nullptr;
+		}
+
+		const EResourceForm Form = UFGItemDescriptor::GetForm(ItemClass);
+		if (Form != EResourceForm::RF_LIQUID && Form != EResourceForm::RF_GAS)
+		{
+			return nullptr;
+		}
+
+		AFGBuildableManufacturer* Manufacturer =
+			Cast<AFGBuildableManufacturer>(Inventory->GetOwner());
+		if (!IsValid(Manufacturer) ||
+			Manufacturer->GetInputInventory() != Inventory ||
+			!Manufacturer->GetCurrentRecipe())
+		{
+			return nullptr;
+		}
+
+		const TSubclassOf<UFGRecipe> Recipe = Manufacturer->GetCurrentRecipe();
+		const FCachedRecipeLimits* Limits = RecipeLimitCache.Find(Recipe);
+		if (Limits == nullptr)
+		{
+			Limits = GetOrCreateRecipeLimits(Manufacturer);
+		}
+
+		return Limits != nullptr
+			? FindCachedLimit(Limits->Inputs, ItemClass)
+			: nullptr;
 	}
 
 	bool ShouldBlockGeneratorFuelCollection(AFGBuildableGeneratorFuel* Generator)
@@ -810,6 +1133,26 @@ void FCycleBuffersModule::StartupModule()
 			[](AFGBuildableManufacturer* Manufacturer, TSubclassOf<UFGRecipe> Recipe)
 			{
 				ApplyCycleBuffers(Manufacturer);
+			});
+
+		/*
+		 * Manufacturer fluid pulling asks GetSlotSize using the ingredient class but
+		 * may use a pipe access index that differs from the recipe ingredient/storage
+		 * index. Override the queried capacity by item class so the correct cycle cap
+		 * is returned regardless of physical pipe-port ordering.
+		 */
+		SUBSCRIBE_METHOD(
+			UFGInventoryComponent::GetSlotSize,
+			[](auto& Scope,
+				const UFGInventoryComponent* Inventory,
+				int32 Index,
+				TSubclassOf<UFGItemDescriptor> ItemDesc)
+			{
+				if (const FCachedItemLimit* Limit =
+					GetManufacturerFluidInputLimit(Inventory, ItemDesc))
+				{
+					Scope.Override(Limit->BufferLimit);
+				}
 			});
 
 		SUBSCRIBE_METHOD_VIRTUAL_AFTER(
