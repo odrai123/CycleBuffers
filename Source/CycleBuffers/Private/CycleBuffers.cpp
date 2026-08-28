@@ -3,11 +3,15 @@
 #include "Buildables/FGBuildableGeneratorFuel.h"
 #include "Buildables/FGBuildableGeneratorNuclear.h"
 #include "Buildables/FGBuildableManufacturer.h"
+#include "CycleBuffersExperimentalCategory.h"
 #include "EngineUtils.h"
+#include "FGFactoryConnectionComponent.h"
 #include "FGInventoryComponent.h"
 #include "FGRecipe.h"
 #include "ItemAmount.h"
+#include "Module/GameInstanceModule.h"
 #include "Patching/NativeHookManager.h"
+#include "Registry/SessionSettingsRegistry.h"
 #include "Resources/FGItemDescriptor.h"
 #include "SessionSettings/SessionSettingsManager.h"
 
@@ -22,6 +26,8 @@ namespace
 	static const FString EnableStackBypassSettingId = TEXT("CycleBuffers.EnableStackBypass");
 	static const FString EnableGeneratorBuffersSettingId = TEXT("CycleBuffers.EnableGeneratorBuffers");
 	static const FString GeneratorBufferCyclesSettingId = TEXT("CycleBuffers.GeneratorBufferCycles");
+	static const FString RequireSufficientInputBeltsConnectedSettingId =
+		TEXT("CycleBuffers.RequireSufficientInputBeltsConnected");
 
 	struct FCachedItemLimit
 	{
@@ -100,6 +106,8 @@ namespace
 	bool CachedStackBypassEnabled = false;
 	bool CachedGeneratorBuffersEnabled = true;
 	int32 CachedGeneratorBufferCycles = 3;
+	bool CachedRequireSufficientInputBeltsConnected = false;
+	bool bInputBeltHeuristicSettingRegistered = false;
 
 	TWeakObjectPtr<USessionSettingsManager> SubscribedSessionSettingsManager;
 	FOnOptionUpdated SessionSettingsUpdatedDelegate;
@@ -386,6 +394,7 @@ namespace
 		const bool ManufacturerSettingChanged =
 			SettingId == EnableMachineBuffersSettingId ||
 			SettingId == EnableStackBypassSettingId ||
+			SettingId == RequireSufficientInputBeltsConnectedSettingId ||
 			SettingId == InputSettingId ||
 			SettingId == OutputSettingId;
 		const bool GeneratorSettingChanged =
@@ -473,11 +482,13 @@ namespace
 		UObject* WorldContext,
 		bool& OutEnabled,
 		bool& OutAllowStackBypass,
+		bool& OutRequireSufficientInputBeltsConnected,
 		int32& OutInputCycles,
 		int32& OutOutputCycles)
 	{
 		OutEnabled = true;
 		OutAllowStackBypass = false;
+		OutRequireSufficientInputBeltsConnected = false;
 		OutInputCycles = 3;
 		OutOutputCycles = 10;
 
@@ -500,6 +511,8 @@ namespace
 
 		OutEnabled = SessionSettings->GetBoolOptionValue(EnableMachineBuffersSettingId);
 		OutAllowStackBypass = SessionSettings->GetBoolOptionValue(EnableStackBypassSettingId);
+		OutRequireSufficientInputBeltsConnected =
+			SessionSettings->GetBoolOptionValue(RequireSufficientInputBeltsConnectedSettingId);
 		OutInputCycles = SessionSettings->GetIntOptionValue(InputSettingId);
 		OutOutputCycles = SessionSettings->GetIntOptionValue(OutputSettingId);
 
@@ -549,15 +562,18 @@ namespace
 
 		bool Enabled = true;
 		bool AllowStackBypass = false;
+		bool RequireSufficientInputBeltsConnected = false;
 		int32 InputCycles = 3;
 		int32 OutputCycles = 10;
 		GetCycleBufferSettings(
 			Manufacturer,
 			Enabled,
 			AllowStackBypass,
+			RequireSufficientInputBeltsConnected,
 			InputCycles,
 			OutputCycles);
 		CachedMachineBuffersEnabled = Enabled;
+		CachedRequireSufficientInputBeltsConnected = RequireSufficientInputBeltsConnected;
 		CheckForConfigurationChange(InputCycles, OutputCycles, AllowStackBypass);
 
 		if (const FCachedRecipeLimits* Existing = RecipeLimitCache.Find(Recipe))
@@ -699,6 +715,50 @@ namespace
 		}
 	}
 
+	/*
+	 * Whether Manufacturer has enough belt inputs connected to satisfy the
+	 * insufficient-input-belts heuristic, given Limits' recipe requirements.
+	 * True if the connected input-belt count meets or exceeds the number of
+	 * distinct solid ingredients required, or if the recipe needs none.
+	 */
+	bool HasSufficientConnectedInputBelts(AFGBuildableManufacturer* Manufacturer, const FCachedRecipeLimits* Limits)
+	{
+		if (!IsValid(Manufacturer) || Limits == nullptr)
+		{
+			return true;
+		}
+
+		int32 RequiredSolidInputCount = 0;
+		for (const FCachedItemLimit& Limit : Limits->Inputs)
+		{
+			if (Limit.ItemClass && UFGItemDescriptor::GetForm(Limit.ItemClass) == EResourceForm::RF_SOLID)
+			{
+				++RequiredSolidInputCount;
+			}
+		}
+
+		if (RequiredSolidInputCount <= 0)
+		{
+			return true;
+		}
+
+		TArray<UFGFactoryConnectionComponent*> Connectors;
+		Manufacturer->GetComponents<UFGFactoryConnectionComponent>(Connectors);
+
+		int32 ConnectedInputCount = 0;
+		for (UFGFactoryConnectionComponent* Connector : Connectors)
+		{
+			if (IsValid(Connector) &&
+				Connector->GetDirection() == EFactoryConnectionDirection::FCD_INPUT &&
+				Connector->IsConnected())
+			{
+				++ConnectedInputCount;
+			}
+		}
+
+		return ConnectedInputCount >= RequiredSolidInputCount;
+	}
+
 	void ApplyCycleBuffers(AFGBuildableManufacturer* Manufacturer)
 	{
 		if (!IsValid(Manufacturer) || !Manufacturer->GetCurrentRecipe())
@@ -710,15 +770,18 @@ namespace
 
 		bool Enabled = true;
 		bool AllowStackBypass = false;
+		bool RequireSufficientInputBeltsConnected = false;
 		int32 InputCycles = 3;
 		int32 OutputCycles = 10;
 		GetCycleBufferSettings(
 			Manufacturer,
 			Enabled,
 			AllowStackBypass,
+			RequireSufficientInputBeltsConnected,
 			InputCycles,
 			OutputCycles);
 		CachedMachineBuffersEnabled = Enabled;
+		CachedRequireSufficientInputBeltsConnected = RequireSufficientInputBeltsConnected;
 		CheckForConfigurationChange(InputCycles, OutputCycles, AllowStackBypass);
 
 		if (!CachedMachineBuffersEnabled)
@@ -737,6 +800,12 @@ namespace
 		const FCachedRecipeLimits* Limits = GetOrCreateRecipeLimits(Manufacturer);
 		if (Limits == nullptr)
 		{
+			return;
+		}
+
+		if (CachedRequireSufficientInputBeltsConnected && !HasSufficientConnectedInputBelts(Manufacturer, Limits))
+		{
+			RestoreManufacturerBuffers(Manufacturer);
 			return;
 		}
 
@@ -1112,6 +1181,88 @@ namespace
 
 		return WaterStack.NumItems >= WaterLimit;
 	}
+
+	/*
+	 * Re-applies buffer sizing for Connector's owning manufacturer after its
+	 * connection state changes; no-ops for non-input or non-manufacturer
+	 * connectors. ApplyCycleBuffers recomputes from live state, so no
+	 * separate restore path is needed here.
+	 */
+	void ReevaluateManufacturerConnector(UFGFactoryConnectionComponent* Connector)
+	{
+		if (!IsValid(Connector) || Connector->GetDirection() != EFactoryConnectionDirection::FCD_INPUT)
+		{
+			return;
+		}
+
+		if (AFGBuildableManufacturer* Manufacturer = Cast<AFGBuildableManufacturer>(Connector->GetOwner()))
+		{
+			ApplyCycleBuffers(Manufacturer);
+		}
+	}
+
+	/*
+	 * Registers the insufficient-input-belts checkbox on GameInstanceModule's
+	 * game instance, under the Experimental sub-category rather than Machine
+	 * Cycles, since this heuristic hasn't been promoted to a core setting.
+	 * No-ops if already registered or if GameInstanceModule isn't ready yet.
+	 */
+	void RegisterInputBeltHeuristicSetting(UGameInstanceModule* GameInstanceModule)
+	{
+		if (bInputBeltHeuristicSettingRegistered || !IsValid(GameInstanceModule))
+		{
+			return;
+		}
+
+		UGameInstance* GameInstance = GameInstanceModule->GetGameInstance();
+		if (!IsValid(GameInstance))
+		{
+			return;
+		}
+
+		USMLSessionSettingsRegistry* Registry = GameInstance->GetSubsystem<USMLSessionSettingsRegistry>();
+		if (!IsValid(Registry))
+		{
+			return;
+		}
+
+		UClass* CategoryClass =
+			LoadClass<UFGUserSettingCategory>(nullptr, TEXT("/CycleBuffers/SSC_CycleBuffers.SSC_CycleBuffers_C"));
+		UClass* SubCategoryClass = UCycleBuffersExperimentalCategory::StaticClass();
+		if (!CategoryClass)
+		{
+			UE_LOG(LogCycleBuffers, Warning,
+				TEXT("Failed to load %s category class - skipping registration."),
+				*RequireSufficientInputBeltsConnectedSettingId);
+			return;
+		}
+
+		USMLSessionSetting* NewSetting = NewObject<USMLSessionSetting>(Registry);
+		NewSetting->StrId = RequireSufficientInputBeltsConnectedSettingId;
+		NewSetting->DisplayName =
+			LOCTEXT("RequireSufficientInputBeltsConnected_DisplayName", "Opt-Out Buildings With Insufficient Input Belts");
+		NewSetting->ToolTip = LOCTEXT("RequireSufficientInputBeltsConnected_ToolTip",
+			"Only shrink a machine's input buffers once enough belt inputs are connected to cover every solid "
+			"ingredient its current recipe requires -- it's the count that matters, not which specific ports. "
+			"Newly-placed or partially-wired machines keep their normal buffer size, so hand-feeding stays easy "
+			"while a factory line is still being built. Fluid/pipe inputs are never counted, since liquids can't "
+			"be hand-fed.");
+		NewSetting->IsSettingSessionWide = true;
+
+		UFGUserSetting_CheckBox* CheckBox = NewObject<UFGUserSetting_CheckBox>(NewSetting);
+		CheckBox->DefaultCheckBoxValue = false;
+		NewSetting->ValueSelector = CheckBox;
+
+		FSettingsWidgetLocationDescriptor Location;
+		Location.CategoryClass = CategoryClass;
+		Location.SubCategoryClass = SubCategoryClass;
+		NewSetting->WidgetsToCreate.Add(Location);
+
+		Registry->RegisterSessionSetting(TEXT("CycleBuffers"), NewSetting);
+		bInputBeltHeuristicSettingRegistered = true;
+
+		UE_LOG(LogCycleBuffers, Log, TEXT("Registered %s session setting."), *RequireSufficientInputBeltsConnectedSettingId);
+	}
 }
 
 void FCycleBuffersModule::StartupModule()
@@ -1161,6 +1312,43 @@ void FCycleBuffersModule::StartupModule()
 			[](AFGBuildableGeneratorFuel* Generator)
 			{
 				ApplyGeneratorBuffers(Generator);
+			});
+
+		/* DispatchLifecycleEvent fires for every installed mod's root module, not just ours -- the ModReference check is required, not incidental. */
+		SUBSCRIBE_METHOD_VIRTUAL_AFTER(
+			UGameInstanceModule::DispatchLifecycleEvent,
+			GetDefault<UGameInstanceModule>(),
+			[](UGameInstanceModule* GameInstanceModule, ELifecyclePhase Phase)
+			{
+				if (Phase == ELifecyclePhase::INITIALIZATION &&
+					GameInstanceModule->GetOwnerModReference() == FName(TEXT("CycleBuffers")))
+				{
+					RegisterInputBeltHeuristicSetting(GameInstanceModule);
+				}
+			});
+
+		/* Hologram preview never calls SetConnection/ClearConnection on a real connector; these only fire on actual placement/removal. */
+		SUBSCRIBE_METHOD_AFTER(
+			UFGFactoryConnectionComponent::SetConnection,
+			[](UFGFactoryConnectionComponent* Connector, UFGFactoryConnectionComponent* ToComponent)
+			{
+				ReevaluateManufacturerConnector(Connector);
+				ReevaluateManufacturerConnector(ToComponent);
+			});
+
+		SUBSCRIBE_METHOD(
+			UFGFactoryConnectionComponent::ClearConnection,
+			[](auto& Scope, UFGFactoryConnectionComponent* Connector)
+			{
+				// ClearConnection() clears both ends but only exposes `this` --
+				// capture the other side before it's cleared.
+				UFGFactoryConnectionComponent* Other =
+					IsValid(Connector) ? Connector->GetConnection() : nullptr;
+
+				Scope(Connector);
+
+				ReevaluateManufacturerConnector(Connector);
+				ReevaluateManufacturerConnector(Other);
 			});
 
 		using FFactoryCollectFuelHook = HookInvoker<
